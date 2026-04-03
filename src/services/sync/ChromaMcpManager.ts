@@ -225,8 +225,10 @@ export class ChromaMcpManager {
     }
 
     // Local mode: persistent client with data directory
+    // Uses benben988/chroma-mcp fork which supports BGE-M3 embedding
     return [
       '--python', pythonVersion,
+      '--from', 'git+https://github.com/benben988/chroma-mcp.git',
       'chroma-mcp',
       '--client-type', 'persistent',
       '--data-dir', DEFAULT_CHROMA_DATA_DIR.replace(/\\/g, '/')
@@ -440,6 +442,14 @@ export class ChromaMcpManager {
         baseEnv[key] = value;
       }
     }
+
+    // Ensure common tool paths are in PATH (daemon may not inherit full shell PATH)
+    const extraPaths = [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      `${process.env.HOME}/.local/bin`,
+    ].filter(Boolean).join(':');
+    baseEnv['PATH'] = `${extraPaths}:${baseEnv['PATH'] || '/usr/bin:/bin'}`;
 
     const combinedCertPath = this.getCombinedCertPath();
     if (!combinedCertPath) {

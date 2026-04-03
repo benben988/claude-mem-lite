@@ -6,7 +6,6 @@
  *
  * Sources:
  * - Server patterns from tests/server/server.test.ts
- * - Session routes from src/services/worker/http/routes/SessionRoutes.ts
  * - Search routes from src/services/worker/http/routes/SearchRoutes.ts
  */
 

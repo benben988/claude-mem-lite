@@ -12,7 +12,6 @@ import {
   UserPromptRecord,
   LatestPromptResult
 } from '../../types/database.js';
-import type { PendingMessageStore } from './PendingMessageStore.js';
 import { computeObservationContentHash, findDuplicateObservation } from './observations/store.js';
 
 /**
@@ -1749,7 +1748,6 @@ export class SessionStore {
    * @param observations - Array of observations to store (can be empty)
    * @param summary - Optional summary to store
    * @param messageId - Pending message ID to mark as processed
-   * @param pendingStore - PendingMessageStore instance for marking complete
    * @param promptNumber - Optional prompt number
    * @param discoveryTokens - Discovery tokens count
    * @param overrideTimestampEpoch - Optional override timestamp
@@ -1777,7 +1775,6 @@ export class SessionStore {
       notes: string | null;
     } | null,
     messageId: number,
-    _pendingStore: PendingMessageStore,
     promptNumber?: number,
     discoveryTokens: number = 0,
     overrideTimestampEpoch?: number

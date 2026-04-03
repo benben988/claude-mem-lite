@@ -4,17 +4,13 @@
  * Extracted from worker-service.ts to provide centralized shutdown coordination.
  * Handles:
  * - HTTP server closure (with Windows-specific delays)
- * - Session manager shutdown coordination
- * - Child process cleanup (Windows zombie port fix)
+ * - MCP client cleanup
+ * - Database cleanup
  */
 
 import http from 'http';
 import { logger } from '../../utils/logger.js';
 import { stopSupervisor } from '../../supervisor/index.js';
-
-export interface ShutdownableService {
-  shutdownAll(): Promise<void>;
-}
 
 export interface CloseableClient {
   close(): Promise<void>;
@@ -25,21 +21,12 @@ export interface CloseableDatabase {
 }
 
 /**
- * Stoppable service interface for ChromaMcpManager
- */
-export interface StoppableService {
-  stop(): Promise<void>;
-}
-
-/**
  * Configuration for graceful shutdown
  */
 export interface GracefulShutdownConfig {
   server: http.Server | null;
-  sessionManager: ShutdownableService;
   mcpClient?: CloseableClient;
   dbManager?: CloseableDatabase;
-  chromaMcpManager?: StoppableService;
 }
 
 /**
@@ -58,28 +45,18 @@ export async function performGracefulShutdown(config: GracefulShutdownConfig): P
     logger.info('SYSTEM', 'HTTP server closed');
   }
 
-  // STEP 2: Shutdown active sessions
-  await config.sessionManager.shutdownAll();
-
-  // STEP 3: Close MCP client connection (signals child to exit gracefully)
+  // STEP 2: Close MCP client connection (signals child to exit gracefully)
   if (config.mcpClient) {
     await config.mcpClient.close();
     logger.info('SYSTEM', 'MCP client closed');
   }
 
-  // STEP 4: Stop Chroma MCP connection
-  if (config.chromaMcpManager) {
-    logger.info('SHUTDOWN', 'Stopping Chroma MCP connection...');
-    await config.chromaMcpManager.stop();
-    logger.info('SHUTDOWN', 'Chroma MCP connection stopped');
-  }
-
-  // STEP 5: Close database connection (includes ChromaSync cleanup)
+  // STEP 3: Close database connection
   if (config.dbManager) {
     await config.dbManager.close();
   }
 
-  // STEP 6: Supervisor handles tracked child termination, PID cleanup, and stale sockets.
+  // STEP 4: Supervisor handles tracked child termination, PID cleanup, and stale sockets.
   await stopSupervisor();
 
   logger.info('SYSTEM', 'Worker shutdown complete');

@@ -18,8 +18,6 @@ import { HOOK_TIMEOUTS } from '../shared/hook-constants.js';
 import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
 import { getAuthMethodDescription } from '../shared/EnvManager.js';
 import { logger } from '../utils/logger.js';
-import { ChromaMcpManager } from './sync/ChromaMcpManager.js';
-import { ChromaSync } from './sync/ChromaSync.js';
 import { configureSupervisorSignalHandlers, getSupervisor, startSupervisor } from '../supervisor/index.js';
 import { sanitizeEnv } from '../supervisor/env-sanitizer.js';
 
@@ -76,7 +74,6 @@ import {
   removePidFile,
   getPlatformTimeout,
   aggressiveStartupCleanup,
-  runOneTimeChromaMigration,
   cleanStalePidFile,
   isProcessAlive,
   spawnDaemon,
@@ -96,37 +93,18 @@ import { performGracefulShutdown } from './infrastructure/GracefulShutdown.js';
 // Server imports
 import { Server } from './server/Server.js';
 
-// Integration imports
-import {
-  updateCursorContextForProject,
-  handleCursorCommand
-} from './integrations/CursorHooksInstaller.js';
-
 // Service layer imports
 import { DatabaseManager } from './worker/DatabaseManager.js';
-import { SessionManager } from './worker/SessionManager.js';
-import { SSEBroadcaster } from './worker/SSEBroadcaster.js';
-import { SDKAgent } from './worker/SDKAgent.js';
-import { GeminiAgent, isGeminiSelected, isGeminiAvailable } from './worker/GeminiAgent.js';
-import { OpenRouterAgent, isOpenRouterSelected, isOpenRouterAvailable } from './worker/OpenRouterAgent.js';
-import { PaginationHelper } from './worker/PaginationHelper.js';
-import { SettingsManager } from './worker/SettingsManager.js';
 import { SearchManager } from './worker/SearchManager.js';
 import { FormattingService } from './worker/FormattingService.js';
 import { TimelineService } from './worker/TimelineService.js';
-import { SessionEventBroadcaster } from './worker/events/SessionEventBroadcaster.js';
+import { ChromaMcpManager } from './sync/ChromaMcpManager.js';
+import { ChromaSync } from './sync/ChromaSync.js';
 
 // HTTP route handlers
-import { ViewerRoutes } from './worker/http/routes/ViewerRoutes.js';
-import { SessionRoutes } from './worker/http/routes/SessionRoutes.js';
 import { DataRoutes } from './worker/http/routes/DataRoutes.js';
 import { SearchRoutes } from './worker/http/routes/SearchRoutes.js';
-import { SettingsRoutes } from './worker/http/routes/SettingsRoutes.js';
-import { LogsRoutes } from './worker/http/routes/LogsRoutes.js';
 import { MemoryRoutes } from './worker/http/routes/MemoryRoutes.js';
-
-// Process management for zombie cleanup (Issue #737)
-import { startOrphanReaper, reapOrphanedProcesses, getProcessBySession, ensureProcessExit } from './worker/ProcessRegistry.js';
 
 /**
  * Build JSON status output for hook framework communication.
@@ -164,38 +142,14 @@ export class WorkerService {
 
   // Service layer
   private dbManager: DatabaseManager;
-  private sessionManager: SessionManager;
-  private sseBroadcaster: SSEBroadcaster;
-  private sdkAgent: SDKAgent;
-  private geminiAgent: GeminiAgent;
-  private openRouterAgent: OpenRouterAgent;
-  private paginationHelper: PaginationHelper;
-  private settingsManager: SettingsManager;
-  private sessionEventBroadcaster: SessionEventBroadcaster;
+  private chromaMcpManager: ChromaMcpManager | null = null;
 
   // Route handlers
   private searchRoutes: SearchRoutes | null = null;
 
-  // Chroma MCP manager (lazy - connects on first use)
-  private chromaMcpManager: ChromaMcpManager | null = null;
-
   // Initialization tracking
   private initializationComplete: Promise<void>;
   private resolveInitialization!: () => void;
-
-  // Orphan reaper cleanup function (Issue #737)
-  private stopOrphanReaper: (() => void) | null = null;
-
-  // Stale session reaper interval (Issue #1168)
-  private staleSessionReaperInterval: ReturnType<typeof setInterval> | null = null;
-
-  // AI interaction tracking for health endpoint
-  private lastAiInteraction: {
-    timestamp: number;
-    success: boolean;
-    provider: string;
-    error?: string;
-  } | null = null;
 
   constructor() {
     // Initialize the promise that will resolve when background initialization completes
@@ -205,20 +159,6 @@ export class WorkerService {
 
     // Initialize service layer
     this.dbManager = new DatabaseManager();
-    this.sessionManager = new SessionManager(this.dbManager);
-    this.sseBroadcaster = new SSEBroadcaster();
-    this.sdkAgent = new SDKAgent(this.dbManager, this.sessionManager);
-    this.geminiAgent = new GeminiAgent(this.dbManager, this.sessionManager);
-    this.openRouterAgent = new OpenRouterAgent(this.dbManager, this.sessionManager);
-
-    this.paginationHelper = new PaginationHelper(this.dbManager);
-    this.settingsManager = new SettingsManager(this.dbManager);
-    this.sessionEventBroadcaster = new SessionEventBroadcaster(this.sseBroadcaster, this);
-
-    // Set callback for when sessions are deleted
-    this.sessionManager.setOnSessionDeleted(() => {
-      this.broadcastProcessingStatus();
-    });
 
 
     // Initialize MCP client
@@ -236,19 +176,10 @@ export class WorkerService {
       onRestart: () => this.shutdown(),
       workerPath: __filename,
       getAiStatus: () => {
-        let provider = 'claude';
-        if (isOpenRouterSelected() && isOpenRouterAvailable()) provider = 'openrouter';
-        else if (isGeminiSelected() && isGeminiAvailable()) provider = 'gemini';
         return {
-          provider,
+          provider: 'claude',
           authMethod: getAuthMethodDescription(),
-          lastInteraction: this.lastAiInteraction
-            ? {
-                timestamp: this.lastAiInteraction.timestamp,
-                success: this.lastAiInteraction.success,
-                ...(this.lastAiInteraction.error && { error: this.lastAiInteraction.error }),
-              }
-            : null,
+          lastInteraction: null,
         };
       },
     });
@@ -314,11 +245,7 @@ export class WorkerService {
     });
 
     // Standard routes (registered AFTER guard middleware)
-    this.server.registerRoutes(new ViewerRoutes(this.sseBroadcaster, this.dbManager, this.sessionManager));
-    this.server.registerRoutes(new SessionRoutes(this.sessionManager, this.dbManager, this.sdkAgent, this.geminiAgent, this.openRouterAgent, this.sessionEventBroadcaster, this));
-    this.server.registerRoutes(new DataRoutes(this.paginationHelper, this.dbManager, this.sessionManager, this.sseBroadcaster, this, this.startTime));
-    this.server.registerRoutes(new SettingsRoutes(this.settingsManager));
-    this.server.registerRoutes(new LogsRoutes());
+    this.server.registerRoutes(new DataRoutes(this.dbManager));
     this.server.registerRoutes(new MemoryRoutes(this.dbManager, 'claude-mem'));
   }
 
@@ -371,12 +298,6 @@ export class WorkerService {
 
       const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
 
-      // One-time chroma wipe for users upgrading from versions with duplicate worker bugs.
-      // Only runs in local mode (chroma is local-only). Backfill at line ~414 rebuilds from SQLite.
-      if (settings.CLAUDE_MEM_MODE === 'local' || !settings.CLAUDE_MEM_MODE) {
-        runOneTimeChromaMigration();
-      }
-
       // Initialize ChromaMcpManager only if Chroma is enabled
       const chromaEnabled = settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
       if (chromaEnabled) {
@@ -391,14 +312,6 @@ export class WorkerService {
       logger.info('SYSTEM', `Mode loaded: ${modeId}`);
 
       await this.dbManager.initialize();
-
-      // Reset any messages that were processing when worker died
-      const { PendingMessageStore } = await import('./sqlite/PendingMessageStore.js');
-      const pendingStore = new PendingMessageStore(this.dbManager.getSessionStore().db, 3);
-      const resetCount = pendingStore.resetStaleProcessingMessages(0); // 0 = reset ALL processing
-      if (resetCount > 0) {
-        logger.info('SYSTEM', `Reset ${resetCount} stale processing messages to pending`);
-      }
 
       // Initialize search services
       const formattingService = new FormattingService();
@@ -420,21 +333,6 @@ export class WorkerService {
       this.initializationCompleteFlag = true;
       this.resolveInitialization();
       logger.info('SYSTEM', 'Core initialization complete (DB + search ready)');
-
-      // Auto-backfill Chroma for all projects if out of sync with SQLite (fire-and-forget)
-      // Controlled by CLAUDE_MEM_CHROMA_BACKFILL setting (default: false)
-      // Backfill loads entire HNSW index into memory (~9-15GB for large DBs)
-      // Only enable when Chroma data is known to be out of sync with SQLite
-      const backfillEnabled = settings.CLAUDE_MEM_CHROMA_BACKFILL === 'true';
-      if (this.chromaMcpManager && backfillEnabled) {
-        ChromaSync.backfillAllProjects().then(() => {
-          logger.info('CHROMA_SYNC', 'Backfill check complete for all projects');
-        }).catch(error => {
-          logger.error('CHROMA_SYNC', 'Backfill failed (non-blocking)', {}, error as Error);
-        });
-      } else if (this.chromaMcpManager) {
-        logger.info('CHROMA_SYNC', 'Backfill skipped (CLAUDE_MEM_CHROMA_BACKFILL not enabled)');
-      }
 
       // Connect to MCP server
       const mcpServerPath = path.join(__dirname, 'mcp-server.cjs');
@@ -484,41 +382,6 @@ export class WorkerService {
       }
       this.mcpReady = true;
       logger.success('WORKER', 'MCP server connected');
-
-      // Start orphan reaper to clean up zombie processes (Issue #737)
-      this.stopOrphanReaper = startOrphanReaper(() => {
-        const activeIds = new Set<number>();
-        for (const [id] of this.sessionManager['sessions']) {
-          activeIds.add(id);
-        }
-        return activeIds;
-      });
-      logger.info('SYSTEM', 'Started orphan reaper (runs every 30 seconds)');
-
-      // Reap stale sessions to unblock orphan process cleanup (Issue #1168)
-      this.staleSessionReaperInterval = setInterval(async () => {
-        try {
-          const reaped = await this.sessionManager.reapStaleSessions();
-          if (reaped > 0) {
-            logger.info('SYSTEM', `Reaped ${reaped} stale sessions`);
-          }
-        } catch (e) {
-          logger.error('SYSTEM', 'Stale session reaper error', { error: e instanceof Error ? e.message : String(e) });
-        }
-      }, 2 * 60 * 1000);
-
-      // Auto-recover orphaned queues (fire-and-forget with error logging)
-      this.processPendingQueues(50).then(result => {
-        if (result.sessionsStarted > 0) {
-          logger.info('SYSTEM', `Auto-recovered ${result.sessionsStarted} sessions with pending work`, {
-            totalPending: result.totalPendingSessions,
-            started: result.sessionsStarted,
-            sessionIds: result.startedSessionIds
-          });
-        }
-      }).catch(error => {
-        logger.error('SYSTEM', 'Auto-recovery of pending queues failed', {}, error as Error);
-      });
     } catch (error) {
       logger.error('SYSTEM', 'Background initialization failed', {}, error as Error);
       throw error;
@@ -526,430 +389,17 @@ export class WorkerService {
   }
 
   /**
-   * Get the appropriate agent based on provider settings.
-   * Same logic as SessionRoutes.getActiveAgent() for consistency.
-   */
-  private getActiveAgent(): SDKAgent | GeminiAgent | OpenRouterAgent {
-    if (isOpenRouterSelected() && isOpenRouterAvailable()) {
-      return this.openRouterAgent;
-    }
-    if (isGeminiSelected() && isGeminiAvailable()) {
-      return this.geminiAgent;
-    }
-    return this.sdkAgent;
-  }
-
-  /**
-   * Start a session processor
-   * On SDK resume failure (terminated session), falls back to Gemini/OpenRouter if available,
-   * otherwise marks messages abandoned and removes session so queue does not grow unbounded.
-   */
-  private startSessionProcessor(
-    session: ReturnType<typeof this.sessionManager.getSession>,
-    source: string
-  ): void {
-    if (!session) return;
-
-    const sid = session.sessionDbId;
-    const agent = this.getActiveAgent();
-    const providerName = agent.constructor.name;
-
-    // Before starting generator, check if AbortController is already aborted
-    // This can happen after a previous generator was aborted but the session still has pending work
-    if (session.abortController.signal.aborted) {
-      logger.debug('SYSTEM', 'Replacing aborted AbortController before starting generator', {
-        sessionId: session.sessionDbId
-      });
-      session.abortController = new AbortController();
-    }
-
-    // Track whether generator failed with an unrecoverable error to prevent infinite restart loops
-    let hadUnrecoverableError = false;
-    let sessionFailed = false;
-
-    logger.info('SYSTEM', `Starting generator (${source}) using ${providerName}`, { sessionId: sid });
-
-    // Track generator activity for stale detection (Issue #1099)
-    session.lastGeneratorActivity = Date.now();
-
-    session.generatorPromise = agent.startSession(session, this)
-      .catch(async (error: unknown) => {
-        const errorMessage = (error as Error)?.message || '';
-
-        // Detect unrecoverable errors that should NOT trigger restart
-        // These errors will fail immediately on retry, causing infinite loops
-        const unrecoverablePatterns = [
-          'Claude executable not found',
-          'CLAUDE_CODE_PATH',
-          'ENOENT',
-          'spawn',
-          'Invalid API key',
-          'FOREIGN KEY constraint failed',
-        ];
-        if (unrecoverablePatterns.some(pattern => errorMessage.includes(pattern))) {
-          hadUnrecoverableError = true;
-          this.lastAiInteraction = {
-            timestamp: Date.now(),
-            success: false,
-            provider: providerName,
-            error: errorMessage,
-          };
-          logger.error('SDK', 'Unrecoverable generator error - will NOT restart', {
-            sessionId: session.sessionDbId,
-            project: session.project,
-            errorMessage
-          });
-          return;
-        }
-
-        // Fallback for terminated SDK sessions (provider abstraction)
-        if (this.isSessionTerminatedError(error)) {
-          logger.warn('SDK', 'SDK resume failed, falling back to standalone processing', {
-            sessionId: session.sessionDbId,
-            project: session.project,
-            reason: error instanceof Error ? error.message : String(error)
-          });
-          return this.runFallbackForTerminatedSession(session, error);
-        }
-
-        // Detect stale resume failures - SDK session context was lost
-        if ((errorMessage.includes('aborted by user') || errorMessage.includes('No conversation found'))
-            && session.memorySessionId) {
-          logger.warn('SDK', 'Detected stale resume failure, clearing memorySessionId for fresh start', {
-            sessionId: session.sessionDbId,
-            memorySessionId: session.memorySessionId,
-            errorMessage
-          });
-          // Clear stale memorySessionId and force fresh init on next attempt
-          this.dbManager.getSessionStore().updateMemorySessionId(session.sessionDbId, null);
-          session.memorySessionId = null;
-          session.forceInit = true;
-        }
-        logger.error('SDK', 'Session generator failed', {
-          sessionId: session.sessionDbId,
-          project: session.project,
-          provider: providerName
-        }, error as Error);
-        sessionFailed = true;
-        this.lastAiInteraction = {
-          timestamp: Date.now(),
-          success: false,
-          provider: providerName,
-          error: errorMessage,
-        };
-        throw error;
-      })
-      .finally(async () => {
-        // CRITICAL: Verify subprocess exit to prevent zombie accumulation (Issue #1168)
-        const trackedProcess = getProcessBySession(session.sessionDbId);
-        if (trackedProcess && trackedProcess.process.exitCode === null) {
-          await ensureProcessExit(trackedProcess, 5000);
-        }
-
-        session.generatorPromise = null;
-
-        // Record successful AI interaction if no error occurred
-        if (!sessionFailed && !hadUnrecoverableError) {
-          this.lastAiInteraction = {
-            timestamp: Date.now(),
-            success: true,
-            provider: providerName,
-          };
-        }
-
-        // Do NOT restart after unrecoverable errors - prevents infinite loops
-        if (hadUnrecoverableError) {
-          this.terminateSession(session.sessionDbId, 'unrecoverable_error');
-          return;
-        }
-
-        const pendingStore = this.sessionManager.getPendingMessageStore();
-
-        // Check if there's pending work that needs processing with a fresh AbortController
-        const pendingCount = pendingStore.getPendingCount(session.sessionDbId);
-
-        // Idle timeout means no new work arrived for 3 minutes - don't restart
-        // But check pendingCount first: a message may have arrived between idle
-        // abort and .finally(), and we must not abandon it
-        if (session.idleTimedOut) {
-          session.idleTimedOut = false; // Reset flag
-          if (pendingCount === 0) {
-            this.terminateSession(session.sessionDbId, 'idle_timeout');
-            return;
-          }
-          // Fall through to pending-work restart below
-        }
-        const MAX_PENDING_RESTARTS = 3;
-
-        if (pendingCount > 0) {
-          // Track consecutive pending-work restarts to prevent infinite loops (e.g. FK errors)
-          session.consecutiveRestarts = (session.consecutiveRestarts || 0) + 1;
-
-          if (session.consecutiveRestarts > MAX_PENDING_RESTARTS) {
-            logger.error('SYSTEM', 'Exceeded max pending-work restarts, stopping to prevent infinite loop', {
-              sessionId: session.sessionDbId,
-              pendingCount,
-              consecutiveRestarts: session.consecutiveRestarts
-            });
-            session.consecutiveRestarts = 0;
-            this.terminateSession(session.sessionDbId, 'max_restarts_exceeded');
-            return;
-          }
-
-          logger.info('SYSTEM', 'Pending work remains after generator exit, restarting with fresh AbortController', {
-            sessionId: session.sessionDbId,
-            pendingCount,
-            attempt: session.consecutiveRestarts
-          });
-          // Reset AbortController for restart
-          session.abortController = new AbortController();
-          // Restart processor
-          this.startSessionProcessor(session, 'pending-work-restart');
-          this.broadcastProcessingStatus();
-        } else {
-          // Successful completion with no pending work — clean up session
-          // removeSessionImmediate fires onSessionDeletedCallback → broadcastProcessingStatus()
-          session.consecutiveRestarts = 0;
-          this.sessionManager.removeSessionImmediate(session.sessionDbId);
-        }
-      });
-  }
-
-  /**
-   * Match errors that indicate the Claude Code process/session is gone (resume impossible).
-   * Used to trigger graceful fallback instead of leaving pending messages stuck forever.
-   */
-  private isSessionTerminatedError(error: unknown): boolean {
-    const msg = error instanceof Error ? error.message : String(error);
-    const normalized = msg.toLowerCase();
-    return (
-      normalized.includes('process aborted by user') ||
-      normalized.includes('processtransport') ||
-      normalized.includes('not ready for writing') ||
-      normalized.includes('session generator failed') ||
-      normalized.includes('claude code process')
-    );
-  }
-
-  /**
-   * When SDK resume fails due to terminated session: try Gemini then OpenRouter to drain
-   * pending messages; if no fallback available, mark messages abandoned and remove session.
-   */
-  private async runFallbackForTerminatedSession(
-    session: ReturnType<typeof this.sessionManager.getSession>,
-    _originalError: unknown
-  ): Promise<void> {
-    if (!session) return;
-
-    const sessionDbId = session.sessionDbId;
-
-    // Fallback agents need memorySessionId for storeObservations
-    if (!session.memorySessionId) {
-      const syntheticId = `fallback-${sessionDbId}-${Date.now()}`;
-      session.memorySessionId = syntheticId;
-      this.dbManager.getSessionStore().updateMemorySessionId(sessionDbId, syntheticId);
-    }
-
-    if (isGeminiAvailable()) {
-      try {
-        await this.geminiAgent.startSession(session, this);
-        return;
-      } catch (e) {
-        logger.warn('SDK', 'Fallback Gemini failed, trying OpenRouter', {
-          sessionId: sessionDbId,
-          error: e instanceof Error ? e.message : String(e)
-        });
-      }
-    }
-
-    if (isOpenRouterAvailable()) {
-      try {
-        await this.openRouterAgent.startSession(session, this);
-        return;
-      } catch (e) {
-        logger.warn('SDK', 'Fallback OpenRouter failed', {
-          sessionId: sessionDbId,
-          error: e instanceof Error ? e.message : String(e)
-        });
-      }
-    }
-
-    // No fallback or both failed: mark messages abandoned and remove session so queue doesn't grow
-    const pendingStore = this.sessionManager.getPendingMessageStore();
-    const abandoned = pendingStore.markAllSessionMessagesAbandoned(sessionDbId);
-    if (abandoned > 0) {
-      logger.warn('SDK', 'No fallback available; marked pending messages abandoned', {
-        sessionId: sessionDbId,
-        abandoned
-      });
-    }
-    this.sessionManager.removeSessionImmediate(sessionDbId);
-    this.sessionEventBroadcaster.broadcastSessionCompleted(sessionDbId);
-  }
-
-  /**
-   * Terminate a session that will not restart.
-   * Enforces the restart-or-terminate invariant: every generator exit
-   * must either call startSessionProcessor() or terminateSession().
-   * No zombie sessions allowed.
-   *
-   * GENERATOR EXIT INVARIANT:
-   *   .finally() → restart? → startSessionProcessor()
-   *                    no?  → terminateSession()
-   */
-  private terminateSession(sessionDbId: number, reason: string): void {
-    const pendingStore = this.sessionManager.getPendingMessageStore();
-    const abandoned = pendingStore.markAllSessionMessagesAbandoned(sessionDbId);
-
-    logger.info('SYSTEM', 'Session terminated', {
-      sessionId: sessionDbId,
-      reason,
-      abandonedMessages: abandoned
-    });
-
-    // removeSessionImmediate fires onSessionDeletedCallback → broadcastProcessingStatus()
-    this.sessionManager.removeSessionImmediate(sessionDbId);
-  }
-
-  /**
-   * Process pending session queues
-   */
-  async processPendingQueues(sessionLimit: number = 10): Promise<{
-    totalPendingSessions: number;
-    sessionsStarted: number;
-    sessionsSkipped: number;
-    startedSessionIds: number[];
-  }> {
-    const { PendingMessageStore } = await import('./sqlite/PendingMessageStore.js');
-    const pendingStore = new PendingMessageStore(this.dbManager.getSessionStore().db, 3);
-    const sessionStore = this.dbManager.getSessionStore();
-
-    // Clean up stale 'active' sessions before processing
-    // Sessions older than 6 hours without activity are likely orphaned
-    const STALE_SESSION_THRESHOLD_MS = 6 * 60 * 60 * 1000;
-    const staleThreshold = Date.now() - STALE_SESSION_THRESHOLD_MS;
-
-    try {
-      const staleSessionIds = sessionStore.db.prepare(`
-        SELECT id FROM sdk_sessions
-        WHERE status = 'active' AND started_at_epoch < ?
-      `).all(staleThreshold) as { id: number }[];
-
-      if (staleSessionIds.length > 0) {
-        const ids = staleSessionIds.map(r => r.id);
-        const placeholders = ids.map(() => '?').join(',');
-
-        sessionStore.db.prepare(`
-          UPDATE sdk_sessions
-          SET status = 'failed', completed_at_epoch = ?
-          WHERE id IN (${placeholders})
-        `).run(Date.now(), ...ids);
-
-        logger.info('SYSTEM', `Marked ${ids.length} stale sessions as failed`);
-
-        const msgResult = sessionStore.db.prepare(`
-          UPDATE pending_messages
-          SET status = 'failed', failed_at_epoch = ?
-          WHERE status = 'pending'
-          AND session_db_id IN (${placeholders})
-        `).run(Date.now(), ...ids);
-
-        if (msgResult.changes > 0) {
-          logger.info('SYSTEM', `Marked ${msgResult.changes} pending messages from stale sessions as failed`);
-        }
-      }
-    } catch (error) {
-      logger.error('SYSTEM', 'Failed to clean up stale sessions', {}, error as Error);
-    }
-
-    const orphanedSessionIds = pendingStore.getSessionsWithPendingMessages();
-
-    const result = {
-      totalPendingSessions: orphanedSessionIds.length,
-      sessionsStarted: 0,
-      sessionsSkipped: 0,
-      startedSessionIds: [] as number[]
-    };
-
-    if (orphanedSessionIds.length === 0) return result;
-
-    logger.info('SYSTEM', `Processing up to ${sessionLimit} of ${orphanedSessionIds.length} pending session queues`);
-
-    for (const sessionDbId of orphanedSessionIds) {
-      if (result.sessionsStarted >= sessionLimit) break;
-
-      try {
-        const existingSession = this.sessionManager.getSession(sessionDbId);
-        if (existingSession?.generatorPromise) {
-          result.sessionsSkipped++;
-          continue;
-        }
-
-        const session = this.sessionManager.initializeSession(sessionDbId);
-        logger.info('SYSTEM', `Starting processor for session ${sessionDbId}`, {
-          project: session.project,
-          pendingCount: pendingStore.getPendingCount(sessionDbId)
-        });
-
-        this.startSessionProcessor(session, 'startup-recovery');
-        result.sessionsStarted++;
-        result.startedSessionIds.push(sessionDbId);
-
-        await new Promise(resolve => setTimeout(resolve, 100));
-      } catch (error) {
-        logger.error('SYSTEM', `Failed to process session ${sessionDbId}`, {}, error as Error);
-        result.sessionsSkipped++;
-      }
-    }
-
-    return result;
-  }
-
-  /**
    * Shutdown the worker service
    */
   async shutdown(): Promise<void> {
-    // Stop orphan reaper before shutdown (Issue #737)
-    if (this.stopOrphanReaper) {
-      this.stopOrphanReaper();
-      this.stopOrphanReaper = null;
-    }
-
-    // Stop stale session reaper (Issue #1168)
-    if (this.staleSessionReaperInterval) {
-      clearInterval(this.staleSessionReaperInterval);
-      this.staleSessionReaperInterval = null;
-    }
-
     await performGracefulShutdown({
       server: this.server.getHttpServer(),
-      sessionManager: this.sessionManager,
       mcpClient: this.mcpClient,
       dbManager: this.dbManager,
-      chromaMcpManager: this.chromaMcpManager || undefined
+      chromaMcpManager: this.chromaMcpManager ?? undefined,
     });
   }
 
-  /**
-   * Broadcast processing status change to SSE clients
-   */
-  broadcastProcessingStatus(): void {
-    const queueDepth = this.sessionManager.getTotalActiveWork();
-    const isProcessing = queueDepth > 0;
-    const activeSessions = this.sessionManager.getActiveSessionCount();
-
-    logger.info('WORKER', 'Broadcasting processing status', {
-      isProcessing,
-      queueDepth,
-      activeSessions
-    });
-
-    this.sseBroadcaster.broadcast({
-      type: 'processing_status',
-      isProcessing,
-      queueDepth
-    });
-  }
 }
 
 // ============================================================================
@@ -1166,21 +616,14 @@ async function main() {
       break;
     }
 
-    case 'cursor': {
-      const subcommand = process.argv[3];
-      const cursorResult = await handleCursorCommand(subcommand, process.argv.slice(4));
-      process.exit(cursorResult);
-      break;
-    }
-
     case 'hook': {
       // Validate CLI args first (before any I/O)
       const platform = process.argv[3];
       const event = process.argv[4];
       if (!platform || !event) {
         console.error('Usage: claude-mem hook <platform> <event>');
-        console.error('Platforms: claude-code, cursor, raw');
-        console.error('Events: context, session-init, observation, summarize, session-complete');
+        console.error('Platforms: claude-code, raw');
+        console.error('Events: context');
         process.exit(1);
       }
 
@@ -1198,22 +641,6 @@ async function main() {
 
       const { hookCommand } = await import('../cli/hook-command.js');
       await hookCommand(platform, event);
-      break;
-    }
-
-    case 'generate': {
-      const dryRun = process.argv.includes('--dry-run');
-      const { generateClaudeMd } = await import('../cli/claude-md-commands.js');
-      const result = await generateClaudeMd(dryRun);
-      process.exit(result);
-      break;
-    }
-
-    case 'clean': {
-      const dryRun = process.argv.includes('--dry-run');
-      const { cleanClaudeMd } = await import('../cli/claude-md-commands.js');
-      const result = await cleanClaudeMd(dryRun);
-      process.exit(result);
       break;
     }
 

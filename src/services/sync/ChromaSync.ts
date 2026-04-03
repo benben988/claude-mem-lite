@@ -13,9 +13,9 @@
  */
 
 import { ChromaMcpManager } from './ChromaMcpManager.js';
-import { ParsedObservation, ParsedSummary } from '../../sdk/parser.js';
 import { SessionStore } from '../sqlite/SessionStore.js';
 import { logger } from '../../utils/logger.js';
+import type { ParsedObservation, ParsedSummary } from '../worker-types.js';
 
 interface ChromaDocument {
   id: string;
@@ -98,7 +98,8 @@ export class ChromaSync {
     const chromaMcp = ChromaMcpManager.getInstance();
     try {
       await chromaMcp.callTool('chroma_create_collection', {
-        collection_name: this.collectionName
+        collection_name: this.collectionName,
+        embedding_function_name: 'bge-m3'
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

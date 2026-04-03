@@ -1,30 +1,18 @@
 {
-  "name": "claude-mem",
-  "version": "1.4.0",
-  "description": "Memory compression system for Claude Code - persist context across sessions",
+  "name": "claude-mem-lite",
+  "version": "1.0.0",
+  "description": "Lightweight persistent memory for Claude Code - manual save + semantic search",
   "keywords": [
     "claude",
     "claude-code",
-    "claude-agent-sdk",
     "mcp",
     "plugin",
     "memory",
-    "compression",
-    "knowledge-graph",
-    "transcript",
     "typescript",
     "nodejs"
   ],
   "author": "Alex Newman",
   "license": "AGPL-3.0",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/thedotmack/claude-mem.git"
-  },
-  "homepage": "https://github.com/thedotmack/claude-mem#readme",
-  "bugs": {
-    "url": "https://github.com/thedotmack/claude-mem/issues"
-  },
   "type": "module",
   "exports": {
     ".": {
@@ -48,7 +36,7 @@
   "scripts": {
     "dev": "npm run build-and-sync",
     "build": "node scripts/build-hooks.js",
-    "build-and-sync": "npm run build && npm run sync-marketplace && sleep 1 && cd ~/.claude/plugins/marketplaces/thedotmack && npm run worker:restart",
+    "build-and-sync": "npm run build && npm run sync-marketplace && sleep 1 && cd ~/.claude/plugins/marketplaces/benben988 && npm run worker:restart",
     "sync-marketplace": "node scripts/sync-marketplace.cjs",
     "sync-marketplace:force": "node scripts/sync-marketplace.cjs --force",
     "build:binaries": "node scripts/build-worker-binary.js",
@@ -58,7 +46,7 @@
     "discord:notify": "node scripts/discord-release-notify.js",
     "worker:start": "bun plugin/scripts/worker-service.cjs start",
     "worker:stop": "bun plugin/scripts/worker-service.cjs stop",
-    "worker:restart": "bun plugin/scripts/worker-service.cjs restart",
+    "worker:restart": "~/.bun/bin/bun plugin/scripts/worker-service.cjs restart",
     "worker:status": "bun plugin/scripts/worker-service.cjs status",
     "queue": "bun scripts/check-pending-queue.ts",
     "queue:process": "bun scripts/check-pending-queue.ts --process",

@@ -1,12 +1,11 @@
 /**
  * Hook Execution End-to-End Integration Tests
  *
- * Tests the full session lifecycle: SessionStart -> PostToolUse -> SessionEnd
+ * Tests the full session lifecycle: SessionStart -> SessionEnd
  * Uses real worker on test port with in-memory SQLite database.
  *
  * Sources:
  * - Hook implementations from src/hooks/*.ts
- * - Session routes from src/services/worker/http/routes/SessionRoutes.ts
  * - Server patterns from tests/server/server.test.ts
  */
 

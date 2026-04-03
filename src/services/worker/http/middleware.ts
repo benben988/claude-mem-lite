@@ -7,8 +7,6 @@
 
 import express, { Request, Response, NextFunction, RequestHandler } from 'express';
 import cors from 'cors';
-import path from 'path';
-import { getPackageRoot } from '../../../shared/paths.js';
 import { logger } from '../../../utils/logger.js';
 
 /**
@@ -48,7 +46,7 @@ export function createMiddleware(
     const staticExtensions = ['.html', '.js', '.css', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.woff', '.woff2', '.ttf', '.eot'];
     const isStaticAsset = staticExtensions.some(ext => req.path.endsWith(ext));
     const isPollingEndpoint = req.path === '/api/logs'; // Skip logs endpoint to avoid noise from auto-refresh
-    if (req.path.startsWith('/health') || req.path === '/' || isStaticAsset || isPollingEndpoint) {
+    if (req.path.startsWith('/api/health') || req.path === '/' || isStaticAsset || isPollingEndpoint) {
       return next();
     }
 
@@ -69,11 +67,6 @@ export function createMiddleware(
 
     next();
   });
-
-  // Serve static files for web UI (viewer-bundle.js, logos, fonts, etc.)
-  const packageRoot = getPackageRoot();
-  const uiDir = path.join(packageRoot, 'plugin', 'ui');
-  middlewares.push(express.static(uiDir));
 
   return middlewares;
 }

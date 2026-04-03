@@ -11,9 +11,6 @@
 
 import express, { Request, Response, Application } from 'express';
 import http from 'http';
-import * as fs from 'fs';
-import path from 'path';
-import { ALLOWED_OPERATIONS, ALLOWED_TOPICS } from './allowed-constants.js';
 import { logger } from '../../utils/logger.js';
 import { createMiddleware, summarizeRequestBody, requireLocalhost } from './Middleware.js';
 import { errorHandler, notFoundHandler } from './ErrorHandler.js';
@@ -198,45 +195,6 @@ export class Server {
       res.status(200).json({ version: BUILT_IN_VERSION });
     });
 
-    // Instructions endpoint - loads SKILL.md sections on-demand
-    this.app.get('/api/instructions', async (req: Request, res: Response) => {
-      const topic = (req.query.topic as string) || 'all';
-      const operation = req.query.operation as string | undefined;
-
-      // Validate topic
-      if (topic && !ALLOWED_TOPICS.includes(topic)) {
-        return res.status(400).json({ error: 'Invalid topic' });
-      }
-
-      try {
-        let content: string;
-
-        if (operation) {
-          // Validate operation
-          if (!ALLOWED_OPERATIONS.includes(operation)) {
-            return res.status(400).json({ error: 'Invalid operation' });
-          }
-          // Path boundary check
-          const OPERATIONS_BASE_DIR = path.resolve(__dirname, '../skills/mem-search/operations');
-          const operationPath = path.resolve(OPERATIONS_BASE_DIR, `${operation}.md`);
-          if (!operationPath.startsWith(OPERATIONS_BASE_DIR + path.sep)) {
-            return res.status(400).json({ error: 'Invalid request' });
-          }
-          content = await fs.promises.readFile(operationPath, 'utf-8');
-        } else {
-          const skillPath = path.join(__dirname, '../skills/mem-search/SKILL.md');
-          const fullContent = await fs.promises.readFile(skillPath, 'utf-8');
-          content = this.extractInstructionSection(fullContent, topic);
-        }
-
-        res.json({
-          content: [{ type: 'text', text: content }]
-        });
-      } catch (error) {
-        res.status(404).json({ error: 'Instruction not found' });
-      }
-    });
-
     // Admin endpoints for process management (localhost-only)
     this.app.post('/api/admin/restart', requireLocalhost, async (_req: Request, res: Response) => {
       res.json({ status: 'restarting' });
@@ -334,30 +292,4 @@ export class Server {
     });
   }
 
-  /**
-   * Extract a specific section from instruction content
-   */
-  private extractInstructionSection(content: string, topic: string): string {
-    const sections: Record<string, string> = {
-      'workflow': this.extractBetween(content, '## The Workflow', '## Search Parameters'),
-      'search_params': this.extractBetween(content, '## Search Parameters', '## Examples'),
-      'examples': this.extractBetween(content, '## Examples', '## Why This Workflow'),
-      'all': content
-    };
-
-    return sections[topic] || sections['all'];
-  }
-
-  /**
-   * Extract text between two markers
-   */
-  private extractBetween(content: string, startMarker: string, endMarker: string): string {
-    const startIdx = content.indexOf(startMarker);
-    const endIdx = content.indexOf(endMarker);
-
-    if (startIdx === -1) return content;
-    if (endIdx === -1) return content.substring(startIdx);
-
-    return content.substring(startIdx, endIdx).trim();
-  }
 }
