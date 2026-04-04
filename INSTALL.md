@@ -69,6 +69,17 @@ Replace `YOUR_USERNAME` with your actual username (e.g. `mango`).
 
 > **Note**: Use absolute paths, not `~`. The hook environment does not expand `~`.
 
+### Register MCP search tools
+
+> **Important**: Do NOT put MCP servers in `settings.json` — it has known loading bugs.
+> Use `claude mcp add` instead, which writes to `~/.claude.json` and works reliably.
+
+```bash
+claude mcp add claude-mem-lite -s user -- node /Users/YOUR_USERNAME/.claude/plugins/marketplaces/benben988/plugin/scripts/mcp-server.cjs
+```
+
+This registers the MCP search tools (`search`, `timeline`, `get_observations`) for all sessions.
+
 ---
 
 ## Step 3 — Verify
