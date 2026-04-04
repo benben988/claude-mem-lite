@@ -25,8 +25,8 @@ Auto Run Docs/
 # Generated UI files (built from viewer-template.html)
 src/ui/viewer.html
 
-# Local MCP server config (for development only)
-.mcp.json
+# Local MCP server config (cursor dev only)
+# .mcp.json — needed for plugin MCP registration, do not ignore
 .cursor/
 
 # Ignore WebStorm project files (for dinosaur IDE users)
